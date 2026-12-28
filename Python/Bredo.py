@@ -1,7 +1,6 @@
 import subprocess
 import sys
 import os
-import tempfile
 from pathlib import Path
 import numpy as np
 import soundfile as sf
@@ -20,49 +19,42 @@ def obtener_info_audio(ruta_entrada):
     resultado = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
     return int(resultado.stdout.strip())
 
-def calcular_fs_destino(fs_original, modo):
-    multiplicador = MODOS_VALIDOS[modo]
-    es_familia_44 = (fs_original % 44100 == 0) or (fs_original in (11025, 22050, 44100, 88200, 176400, 352800))
-    
-    # Tope máximo DXD (x8 de 44.1kHz o 48kHz) para no exceder límites de FLAC (655.35 kHz)
-    fs_techo = 352800 if es_familia_44 else 384000
-    fs_calculado = fs_original * multiplicador
-    
-    return min(fs_calculado, fs_techo)
-
 def procesar_upscale(ruta_entrada, modo="x8"):
     ruta_entrada = Path(ruta_entrada)
     if not ruta_entrada.exists():
-        print("Path not found.")
+        print(f"Path not found.")
         return
 
     fs_original = obtener_info_audio(ruta_entrada)
-    fs_destino = calcular_fs_destino(fs_original, modo)
+    if fs_original % 44100 == 0 or fs_original in (11025, 22050, 44100, 88200, 176400, 352800):
+        fs_techo = 352800
+    else:
+        fs_techo = 384000
+
+    fs_destino = min(fs_original * MODOS_VALIDOS[modo], fs_techo)
 
     if fs_destino <= fs_original:
-        print(f"Skipping '{ruta_entrada.name}' — already at {fs_original} Hz (target: {fs_destino} Hz).")
+        print(f"Already at {fs_original} Hz. We're going to skip it — {ruta_entrada.name}")
         return
 
-    etiqueta_modo = "x8_max" if modo in ("x8", "max") else modo
-    ruta_salida = ruta_entrada.with_name(f"{ruta_entrada.stem}_upscaled_{etiqueta_modo}_{fs_destino / 1000:g}kHz_24bit.flac")
-    
+    ruta_salida = ruta_entrada.with_name(f"{ruta_entrada.stem}_upscaled_{fs_destino // 1000}kHz_24bit.flac")
     if ruta_salida.exists():
         print(f"Already exists. We're going to skip it — {ruta_salida.name}")
         return
 
-    print(f"Processing [{etiqueta_modo.upper()}] — {fs_original} Hz → {fs_destino} Hz  '{ruta_entrada.name}'")
+    print(f"Processing — {fs_original} Hz → {fs_destino} Hz  '{ruta_entrada.name}'")
 
-    with tempfile.TemporaryDirectory() as temp_dir:
-        temp_wav = os.path.join(temp_dir, "temp_input.wav")
-        temp_out_wav = os.path.join(temp_dir, "temp_output.wav")
+    temp_wav = "temp_input.wav"
+    temp_out_wav = "temp_output.wav"
 
+    try:
         subprocess.run([
             "ffmpeg", "-y", "-v", "error", "-i", str(ruta_entrada),
             "-af", f"aresample={fs_destino}:resampler=soxr",
-            "-acodec", "pcm_f32le", temp_wav
+            "-acodec", "pcm_f64le", temp_wav
         ], check=True)
 
-        audio, _ = sf.read(temp_wav, dtype="float32")
+        audio, _ = sf.read(temp_wav, dtype="float64")
         es_mono = False
         if audio.ndim == 1:
             audio = audio[:, np.newaxis]
@@ -144,9 +136,14 @@ def procesar_upscale(ruta_entrada, modo="x8"):
             str(ruta_salida)
         ], check=True)
 
-        print(f"Done — saved to {ruta_salida.name}.")
+        print(f"Done — saved to {ruta_salida}.")
 
-def procesar_ruta(ruta_objetivo, modo):
+    finally:
+        for temp in (temp_wav, temp_out_wav):
+            if os.path.exists(temp):
+                os.remove(temp)
+
+def procesar_ruta(ruta_objetivo, modo="x8"):
     ruta = Path(ruta_objetivo)
     if not ruta.exists():
         print("The specified path does not exist.")
@@ -168,47 +165,33 @@ def procesar_ruta(ruta_objetivo, modo):
         return
 
     total = len(archivos)
-    print(f"Found {total} files to process (Mode: {modo.upper()}).\n")
+    print(f"Found {total} files to process.\n")
 
     for i, archivo in enumerate(archivos, start=1):
         print(f"[{i}/{total}] ", end="")
         try:
             procesar_upscale(archivo, modo)
         except Exception as e:
-            print(f"Error processing '{archivo.name}': {e}")
+            print(f"Error processing '{archivo.name}'.: {e}")
 
-def pedir_modo_interactivo():
-    print("Selecciona el factor de reescalado:")
-    print("  [1] x2       (ej. 44.1kHz → 88.2kHz  | 48kHz → 96kHz)")
-    print("  [2] x4       (ej. 44.1kHz → 176.4kHz | 48kHz → 192kHz)")
-    print("  [3] x8 (max) (ej. 44.1kHz → 352.8kHz | 48kHz → 384kHz)")
-    
-    opciones = {
-        "1": "x2", "x2": "x2", "2": "x2",
-        "4": "x4", "x4": "x4",
-        "3": "x8", "8": "x8", "x8": "x8", "max": "x8"
-    }
+def seleccionar_modo():
     while True:
-        eleccion = input("Opción [x2 / x4 / x8] (Enter para 'x8'): ").strip().lower()
-        if eleccion == "":
+        modo = input("Select upscaling factor (x2, x4, x8 / max) — default 'x8'.").strip().lower()
+        if not modo:
             return "x8"
-        if eleccion in opciones:
-            return opciones[eleccion]
-        print("Opción no válida. Escribe x2, x4, x8 o max.")
+        if modo in MODOS_VALIDOS:
+            return modo
+        print("Invalid option. Type 'x2', 'x4', 'x8' or 'max'.")
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("Invalid input. Type: python Bredo.py [file / folder] [x2 | x4 | x8 | max]")
-        sys.exit(1)
-
-    ruta_arg = sys.argv[1]
-    
-    if len(sys.argv) >= 3:
+        print("Invalid input. Type 'python Bredo.py [file / folder] [x2 / x4 / x8 / max]'")
+    elif len(sys.argv) >= 3:
         modo_arg = sys.argv[2].lower()
         if modo_arg not in MODOS_VALIDOS:
-            print(f"Invalid mode '{modo_arg}'. Valid options: x2, x4, x8, max")
-            sys.exit(1)
+            print("Invalid option. Type 'python Bredo.py [file / folder] [x2 / x4 / x8 / max]'")
+        else:
+            procesar_ruta(sys.argv[1], modo_arg)
     else:
-        modo_arg = pedir_modo_interactivo()
-
-    procesar_ruta(ruta_arg, modo_arg)
+        modo_sel = seleccionar_modo()
+        procesar_ruta(sys.argv[1], modo_sel)
